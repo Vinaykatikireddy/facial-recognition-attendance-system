@@ -7,8 +7,7 @@ import traceback
 
 
 import asyncio
-import tempfile
-from gradio_client import Client, handle_file
+from face_recognition import detect_faces, generate_face_embedding
 
 
 import cv2
@@ -37,8 +36,7 @@ JWT_ALGORITHM = "HS256"
 JWT_EXPIRY_HOURS = 1
 BUCKET = "student_images"
 
-# Face recognition model
-face_client = Client("VinayKatikireddy/face-recognition", token=os.environ["HF_TOKEN"])
+# Face recognition runs locally on CPU via DeepFace (face_recognition.py)
 
 # Initialize Supabase
 supabase = None
@@ -117,30 +115,14 @@ async def enrich_with_images(students):
             student["image"] = None
     return students
 
-async def call_face_api(image_path: str, api_name: str):
-    """
-    Call the ZeroGPU Gradio Space without blocking
-    the FastAPI event loop.
-    """
-    return await asyncio.to_thread(
-        face_client.predict,
-        image=handle_file(image_path),
-        api_name=api_name
-    )
+async def call_detect_faces(image: np.ndarray):
+    """Run DeepFace face detection in a worker thread without blocking the event loop."""
+    return await asyncio.to_thread(detect_faces, image, True)
 
 
-async def call_detect_faces(image_path: str):
-    return await call_face_api(
-        image_path,
-        "/detect_faces"
-    )
-
-
-async def call_generate_embedding(image_path: str):
-    return await call_face_api(
-        image_path,
-        "/generate_embedding"
-    )
+async def call_generate_embedding(image: np.ndarray):
+    """Run DeepFace ArcFace embedding generation in a worker thread without blocking the event loop."""
+    return await asyncio.to_thread(generate_face_embedding, image)
 
 # ============ ROUTES ============
 @app.get("/")
@@ -661,51 +643,34 @@ async def generate_embedding(
             if not contents:
                 continue
 
+            nparr = np.frombuffer(contents, np.uint8)
+            cv_img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+
+            if cv_img is None:
+                continue
+
             # ------------------------------------------------
-            # Save image temporarily
+            # Local CPU → ArcFace embedding
             # ------------------------------------------------
 
-            with tempfile.NamedTemporaryFile(
-                suffix=".jpg",
-                delete=False
-            ) as temp_file:
+            embedding = await call_generate_embedding(cv_img)
 
-                temp_file.write(contents)
-                image_path = temp_file.name
+            if embedding is None:
+                continue
 
-            try:
+            embedding = np.asarray(
+                embedding,
+                dtype=np.float32
+            )
 
-                # ------------------------------------------------
-                # ZeroGPU → ArcFace embedding
-                # ------------------------------------------------
-
-                embedding = await call_generate_embedding(
-                    image_path
+            if embedding.size != 512:
+                print(
+                    f"Invalid embedding size: "
+                    f"{embedding.size}"
                 )
+                continue
 
-                if embedding is None:
-                    continue
-
-                embedding = np.asarray(
-                    embedding,
-                    dtype=np.float32
-                )
-
-                if embedding.size != 512:
-                    print(
-                        f"Invalid embedding size: "
-                        f"{embedding.size}"
-                    )
-                    continue
-
-                embeddings.append(embedding)
-
-            finally:
-
-                try:
-                    os.remove(image_path)
-                except OSError:
-                    pass
+            embeddings.append(embedding)
 
         if not embeddings:
             raise HTTPException(
@@ -896,225 +861,162 @@ async def recognize_attendance(
 
         for image in images:
 
-            # ------------------------------------------------
-            # Save uploaded image temporarily
-            # ------------------------------------------------
-
             contents = await image.read()
 
             if not contents:
                 continue
 
-            with tempfile.NamedTemporaryFile(
-                suffix=".jpg",
-                delete=False
-            ) as temp_file:
+            nparr = np.frombuffer(contents, np.uint8)
+            cv_img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
 
-                temp_file.write(contents)
-                original_path = temp_file.name
+            if cv_img is None:
+                continue
 
-            try:
+            # ------------------------------------------------
+            # 1. Detect faces locally on CPU
+            # ------------------------------------------------
 
-                # ------------------------------------------------
-                # 1. Detect faces on ZeroGPU
-                # ------------------------------------------------
+            faces = await call_detect_faces(cv_img)
 
-                faces = await call_detect_faces(
-                    original_path
+            if not faces:
+                print("No faces detected.")
+                continue
+
+            print(
+                f"Faces detected: {len(faces)}"
+            )
+
+            image_height, image_width = cv_img.shape[:2]
+
+            # ------------------------------------------------
+            # 2. Process every detected face
+            # ------------------------------------------------
+
+            for face_index, face_obj in enumerate(faces):
+
+                facial_area = face_obj.get(
+                    "facial_area"
                 )
 
-                if not faces:
-                    print("No faces detected.")
+                if not facial_area:
+                    continue
+
+                # RetinaFace facial_area format:
+                #
+                # {
+                #     "x": ...,
+                #     "y": ...,
+                #     "w": ...,
+                #     "h": ...
+                # }
+
+                x = int(facial_area.get("x", 0))
+                y = int(facial_area.get("y", 0))
+                w = int(facial_area.get("w", 0))
+                h = int(facial_area.get("h", 0))
+
+                if w <= 0 or h <= 0:
+                    continue
+
+                # Clamp coordinates to image boundaries
+                x1 = max(0, x)
+                y1 = max(0, y)
+                x2 = min(image_width, x + w)
+                y2 = min(image_height, y + h)
+
+                if x2 <= x1 or y2 <= y1:
+                    continue
+
+                face_crop = cv_img[
+                    y1:y2,
+                    x1:x2
+                ]
+
+                if face_crop.size == 0:
+                    continue
+
+                # ------------------------------------------------
+                # 3. Generate embedding locally on CPU
+                # ------------------------------------------------
+
+                embedding = await call_generate_embedding(face_crop)
+
+                if embedding is None:
+                    print(
+                        "Embedding generation failed."
+                    )
+                    continue
+
+                embedding = np.asarray(
+                    embedding,
+                    dtype=np.float32
+                )
+
+                if embedding.size != 512:
+                    print(
+                        f"Invalid embedding size: "
+                        f"{embedding.size}"
+                    )
+                    continue
+
+                # ------------------------------------------------
+                # 4. Match against PostgreSQL / pgvector
+                # ------------------------------------------------
+
+                threshold = float(
+                    os.getenv(
+                        "FRAS_FACE_MATCHING_THRESHOLD",
+                        "0.68"
+                    )
+                )
+
+                async with db.pool.acquire() as conn:
+
+                    match = await conn.fetchrow(
+                        """
+                        SELECT regid, distance
+                        FROM (
+                            SELECT
+                                regid,
+                                (embedding <=> $1) AS distance
+                            FROM face_embeddings
+                        ) sub
+                        WHERE distance <= $2
+                        ORDER BY distance ASC
+                        LIMIT 1
+                        """,
+                        embedding.tolist(),
+                        1 - threshold
+                    )
+
+                if not match:
+                    print(
+                        f"No match found within "
+                        f"threshold {threshold}."
+                    )
                     continue
 
                 print(
-                    f"Faces detected: {len(faces)}"
+                    f"Match found: "
+                    f"RegID={match['regid']}, "
+                    f"Distance={match['distance']:.4f}"
                 )
 
                 # ------------------------------------------------
-                # Read original image locally
+                # 5. Add unique student
                 # ------------------------------------------------
 
-                nparr = np.frombuffer(
-                    contents,
-                    np.uint8
-                )
+                if match["regid"] not in [
+                    s["regid"]
+                    for s in recognized_students
+                ]:
 
-                cv_img = cv2.imdecode(
-                    nparr,
-                    cv2.IMREAD_COLOR
-                )
-
-                if cv_img is None:
-                    continue
-
-                image_height, image_width = cv_img.shape[:2]
-
-                # ------------------------------------------------
-                # 2. Process every detected face
-                # ------------------------------------------------
-
-                for face_index, face_obj in enumerate(faces):
-
-                    facial_area = face_obj.get(
-                        "facial_area"
-                    )
-
-                    if not facial_area:
-                        continue
-
-                    # RetinaFace facial_area format:
-                    #
-                    # {
-                    #     "x": ...,
-                    #     "y": ...,
-                    #     "w": ...,
-                    #     "h": ...
-                    # }
-
-                    x = int(facial_area.get("x", 0))
-                    y = int(facial_area.get("y", 0))
-                    w = int(facial_area.get("w", 0))
-                    h = int(facial_area.get("h", 0))
-
-                    if w <= 0 or h <= 0:
-                        continue
-
-                    # Clamp coordinates to image boundaries
-                    x1 = max(0, x)
-                    y1 = max(0, y)
-                    x2 = min(image_width, x + w)
-                    y2 = min(image_height, y + h)
-
-                    if x2 <= x1 or y2 <= y1:
-                        continue
-
-                    face_crop = cv_img[
-                        y1:y2,
-                        x1:x2
-                    ]
-
-                    if face_crop.size == 0:
-                        continue
-
-                    # ------------------------------------------------
-                    # Save face crop temporarily
-                    # ------------------------------------------------
-
-                    with tempfile.NamedTemporaryFile(
-                        suffix=".jpg",
-                        delete=False
-                    ) as face_file:
-
-                        cv2.imwrite(
-                            face_file.name,
-                            face_crop
+                    recognized_students.append({
+                        "regid": match["regid"],
+                        "confidence": float(
+                            1 - match["distance"]
                         )
-
-                        face_path = face_file.name
-
-                    try:
-
-                        # ------------------------------------------------
-                        # 3. Generate embedding on ZeroGPU
-                        # ------------------------------------------------
-
-                        embedding = await call_generate_embedding(
-                            face_path
-                        )
-
-                        if embedding is None:
-                            print(
-                                "Embedding generation failed."
-                            )
-                            continue
-
-                        embedding = np.asarray(
-                            embedding,
-                            dtype=np.float32
-                        )
-
-                        if embedding.size != 512:
-                            print(
-                                f"Invalid embedding size: "
-                                f"{embedding.size}"
-                            )
-                            continue
-
-                        # ------------------------------------------------
-                        # 4. Match against PostgreSQL / pgvector
-                        # ------------------------------------------------
-
-                        threshold = float(
-                            os.getenv(
-                                "FRAS_FACE_MATCHING_THRESHOLD",
-                                "0.68"
-                            )
-                        )
-
-                        async with db.pool.acquire() as conn:
-
-                            match = await conn.fetchrow(
-                                """
-                                SELECT regid, distance
-                                FROM (
-                                    SELECT
-                                        regid,
-                                        (embedding <=> $1) AS distance
-                                    FROM face_embeddings
-                                ) sub
-                                WHERE distance <= $2
-                                ORDER BY distance ASC
-                                LIMIT 1
-                                """,
-                                embedding.tolist(),
-                                1 - threshold
-                            )
-
-                        if not match:
-                            print(
-                                f"No match found within "
-                                f"threshold {threshold}."
-                            )
-                            continue
-
-                        print(
-                            f"Match found: "
-                            f"RegID={match['regid']}, "
-                            f"Distance={match['distance']:.4f}"
-                        )
-
-                        # ------------------------------------------------
-                        # 5. Add unique student
-                        # ------------------------------------------------
-
-                        if match["regid"] not in [
-                            s["regid"]
-                            for s in recognized_students
-                        ]:
-
-                            recognized_students.append({
-                                "regid": match["regid"],
-                                "confidence": float(
-                                    1 - match["distance"]
-                                )
-                            })
-
-                    finally:
-
-                        # Remove temporary face crop
-                        try:
-                            os.remove(face_path)
-                        except OSError:
-                            pass
-
-            finally:
-
-                # Remove original temporary image
-                try:
-                    os.remove(original_path)
-                except OSError:
-                    pass
+                    })
 
         return {
             "recognized_students": recognized_students
